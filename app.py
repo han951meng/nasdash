@@ -10119,16 +10119,42 @@ def _send_bark(url, text):
         return str(e)
 
 def _send_email(cfg, text):
+    import socket
     try:
         import smtplib
-        from email.mime.text import MimeText
-        msg = MimeText("nasdash 告警通知\n\n%s\n\n时间：%s" % (text, time.strftime("%Y-%m-%d %H:%M:%S")), "plain", "utf-8")
-        msg["Subject"] = "nasdash 告警"
+        from email.header import Header
+        from email.mime.text import MIMEText
+        host = (cfg.get("smtp_host") or "").strip()
+        if not host:
+            return "SMTP 服务器未填写"
+        msg = MIMEText("nasdash 告警通知\n\n%s\n\n时间：%s" % (text, time.strftime("%Y-%m-%d %H:%M:%S")), "plain", "utf-8")
+        msg["Subject"] = Header("nasdash 告警", "utf-8")
         msg["From"] = cfg.get("user", "")
         msg["To"] = cfg.get("to", "")
-        with smtplib.SMTP_SSL(cfg.get("smtp_host"), int(cfg.get("smtp_port", 465)), timeout=10) as s:
-            s.login(cfg.get("user"), cfg.get("pass"))
-            s.sendmail(cfg.get("user"), [cfg.get("to")], msg.as_string())
+        port = int(cfg.get("smtp_port", 465))
+        # 部分环境 DNS 优先返回 IPv6 但无 IPv6 出网，会导致连接长时间卡住后超时；
+        # 邮件 SMTP 强制走 IPv4，避免 10s 超时内连不上服务器。
+        _orig_gai = socket.getaddrinfo
+        def _ipv4_gai(h, p, family=0, type=0, proto=0, flags=0):
+            if h == host:
+                family = socket.AF_INET
+            return _orig_gai(h, p, family, type, proto, flags)
+        socket.getaddrinfo = _ipv4_gai
+        try:
+            if port == 465:
+                s = smtplib.SMTP_SSL(host, port, timeout=20)
+            else:
+                s = smtplib.SMTP(host, port, timeout=20)
+                s.starttls()
+            with s:
+                # QQ/163 对 AUTH PLAIN 带初始响应可能直接断连，优先用 LOGIN 机制并给出明确报错
+                auth_caps = (s.esmtp_features.get("auth") or "").upper()
+                if "LOGIN" in auth_caps:
+                    s.esmtp_features["auth"] = "LOGIN"
+                s.login(cfg.get("user"), cfg.get("pass"))
+                s.sendmail(cfg.get("user"), [cfg.get("to")], msg.as_string())
+        finally:
+            socket.getaddrinfo = _orig_gai
         return True
     except Exception as e:
         return str(e)
